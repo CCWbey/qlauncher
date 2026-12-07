@@ -48,7 +48,9 @@ jobs:
           if (-not $tag) { $tag = "${{ github.ref_name }}" }
           $zip = "QLaunch-$tag-win-x64.zip"
           Compress-Archive -Path dist\* -DestinationPath $zip
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -ne 0) { gh release create $tag --title $tag --generate-notes }
+          # gh 查不存在的 Release 时会把 "release not found" 写到 stderr，
+          # Actions 的 ErrorActionPreference=Stop 会让脚本当场终止，所以改用列表判断
+          $published = (gh release list --limit 100 --json tagName | ConvertFrom-Json).tagName
+          if ($published -notcontains $tag) { gh release create $tag --title $tag --generate-notes }
           gh release upload $tag $zip --clobber
           Write-Host "已上传 $zip 到 Release $tag（$([math]::Round((Get-Item $zip).Length / 1MB)) MB）"
