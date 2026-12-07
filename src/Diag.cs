@@ -1,19 +1,22 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace QLaunch;
 
 /// <summary>
-/// 留痕：未处理异常和 UI 线程长时间不响应都写进 %APPDATA%\QLaunch\diag.log。
-/// 托盘程序挂起时没有窗口可看，事后只能靠这份记录还原最后卡在哪一步。
+/// 留痕：未处理异常、UI 线程长时间不响应、以及卡住时的线程转储都落在 %APPDATA%\QLaunch。
+/// 托盘程序挂起时没有窗口可看，事后只能靠这些记录还原卡在哪一步、卡在哪个调用里。
 /// </summary>
 internal static class Diag
 {
     private const long MaxBytes = 256 * 1024;
+    private const int MiniDumpNormal = 0x00000000;
 
     private static readonly object Gate = new();
-    private static readonly string LogFile = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "QLaunch", "diag.log");
+    private static readonly string DataDir =
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "QLaunch");
+    private static readonly string LogFile = Path.Combine(DataDir, "diag.log");
 
     private static volatile string _phase = "启动";
     private static long _ping;
@@ -39,6 +42,7 @@ internal static class Diag
     {
         Thread thread = new(() =>
         {
+            int stalls = 0;
             while (true)
             {
                 Thread.Sleep(1000);
@@ -59,8 +63,16 @@ internal static class Diag
                 Thread.Sleep(1200);
                 if (Interlocked.Read(ref _echo) != tick)
                 {
-                    Write("stall", $"UI 线程 1.2s 未处理消息，当前阶段: {_phase}");
+                    stalls++;
+                    Write("stall", $"UI 线程 1.2s 未处理消息，当前阶段: {_phase}（连续第 {stalls} 次）");
+                    if (stalls == 2)
+                    {
+                        // 阶段名只能指到函数，抓一份转储才能看到真正卡住的调用
+                        CaptureStallDump();
+                    }
+                    continue;
                 }
+                stalls = 0;
             }
         })
         {
@@ -69,6 +81,32 @@ internal static class Diag
         };
         thread.Start();
     }
+
+    /// <summary>
+    /// 给当前进程写一份小转储。只带线程栈，几百 KB，能在被系统结束之前落盘。
+    /// </summary>
+    /// <returns>无返回值。</returns>
+    private static void CaptureStallDump()
+    {
+        string file = Path.Combine(DataDir, "stall.dmp");
+        try
+        {
+            using Process self = Process.GetCurrentProcess();
+            using FileStream stream = new(file, FileMode.Create, FileAccess.Write, FileShare.None);
+            bool ok = MiniDumpWriteDump(self.Handle, (uint)self.Id,
+                stream.SafeFileHandle.DangerousGetHandle(), MiniDumpNormal, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            Write("dump", ok ? $"已写出 {file}" : $"写转储失败，错误码 {Marshal.GetLastWin32Error()}");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException
+            or DllNotFoundException or EntryPointNotFoundException or InvalidOperationException)
+        {
+            Debug.WriteLine($"[diag] 写转储失败: {e.Message}");
+        }
+    }
+
+    [DllImport("dbghelp.dll", SetLastError = true)]
+    private static extern bool MiniDumpWriteDump(IntPtr hProcess, uint processId, IntPtr hFile, int dumpType,
+        IntPtr exceptionParam, IntPtr userStreamParam, IntPtr callbackParam);
 
     private static void Write(string kind, string message)
     {

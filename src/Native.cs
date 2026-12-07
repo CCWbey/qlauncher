@@ -160,18 +160,42 @@ internal static class Native
     }
 
     /// <summary>
-    /// 抢占前台焦点。直接 SetForegroundWindow 在别的程序持有前台锁时会静默失败，
-    /// 这里用 AttachThreadInput 把自己的输入队列并入前台线程再抢。
+    /// 抢占前台焦点。直接 SetForegroundWindow 在别的程序持有前台锁时会静默失败。
+    /// AttachThreadInput 能把本线程的输入队列并进前台线程，从而绕过前台锁，但前台线程一旦
+    /// 不响应，调用线程会跟着一起挂死（窗口消息循环停摆，被系统判成 AppHang）——所以它只能
+    /// 是最后一步，而且必须先确认前台窗口还有响应。
     /// </summary>
     /// <param name="hWnd">目标窗口句柄。</param>
     /// <returns>是否成功成为前台窗口。</returns>
     public static bool ForceForeground(IntPtr hWnd)
     {
+        if (GetForegroundWindow() == hWnd)
+        {
+            return true;
+        }
         ShowWindow(hWnd, 5);
-        IntPtr fg = GetForegroundWindow();
-        uint foreThread = GetWindowThreadProcessId(fg, out _);
+        if (SetForegroundWindow(hWnd))
+        {
+            return true;
+        }
+        // 前台锁在"本进程刚产生过输入事件"时会放行，补一次 Alt 敲击远比并输入队列安全
+        TapAlt();
+        if (SetForegroundWindow(hWnd))
+        {
+            return true;
+        }
+        IntPtr foreground = GetForegroundWindow();
+        if (foreground == IntPtr.Zero || IsHungAppWindow(foreground))
+        {
+            Debug.WriteLine("[foreground] 前台窗口已无响应，放弃抢焦点，避免并入它的输入队列");
+            return false;
+        }
+        uint foreThread = GetWindowThreadProcessId(foreground, out _);
         uint thisThread = GetCurrentThreadId();
-        bool attached = foreThread != 0 && foreThread != thisThread && AttachThreadInput(foreThread, thisThread, true);
+        if (foreThread == 0 || foreThread == thisThread || !AttachThreadInput(foreThread, thisThread, true))
+        {
+            return false;
+        }
         try
         {
             BringWindowToTop(hWnd);
@@ -179,13 +203,24 @@ internal static class Native
         }
         finally
         {
-            if (attached)
-            {
-                AttachThreadInput(foreThread, thisThread, false);
-            }
+            AttachThreadInput(foreThread, thisThread, false);
         }
         return GetForegroundWindow() == hWnd;
     }
+
+    /// <summary>
+    /// 单独敲一下 Alt。不为了输入内容，只为让系统认为前台切换发生在本进程内，
+    /// 从而对随后的 SetForegroundWindow 放行。
+    /// </summary>
+    /// <returns>无返回值。</returns>
+    private static void TapAlt()
+    {
+        INPUT[] inputs = [KeyInput(VK_MENU, false), KeyInput(VK_MENU, true)];
+        SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool IsHungAppWindow(IntPtr hWnd);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
