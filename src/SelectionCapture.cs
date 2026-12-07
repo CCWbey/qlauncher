@@ -1,6 +1,4 @@
-using System.Collections.Specialized;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 
 namespace QLaunch;
 
@@ -71,7 +69,7 @@ internal sealed class SelectionCapture
         string? direct = completed == _uia && _uia.IsCompletedSuccessfully ? Limit(_uia.Result) : null;
         if (direct is not null)
         {
-            return IsStaleEcho(direct) ? null : direct;
+            return await IsStaleEchoAsync(direct, cancellationToken) ? null : direct;
         }
 
         Stopwatch release = Stopwatch.StartNew();
@@ -90,23 +88,15 @@ internal sealed class SelectionCapture
         }
         if (_uia.IsCompletedSuccessfully && Limit(_uia.Result) is string selected)
         {
-            return IsStaleEcho(selected) ? null : selected;
+            return await IsStaleEchoAsync(selected, cancellationToken) ? null : selected;
         }
 
-        string? originalText;
-        StringCollection? originalFiles;
-        System.Drawing.Image? originalImage;
-        try
+        // 快照失败或超时就放弃这次取词：读不到原内容就没法还原，也不该冒险清空剪贴板
+        if (ClipboardHop.Capture() is not { } original)
         {
-            originalText = Clipboard.ContainsText() ? Clipboard.GetText() : null;
-            originalFiles = Clipboard.ContainsFileDropList() ? Clipboard.GetFileDropList() : null;
-            originalImage = Clipboard.ContainsImage() ? Clipboard.GetImage() : null;
-        }
-        catch (Exception e) when (e is ExternalException or InvalidOperationException)
-        {
-            Debug.WriteLine($"[selection] Clipboard snapshot failed: {e.Message}");
             return null;
         }
+        string? originalText = original.Text;
 
         uint sequence = Native.ClipboardSequence();
         uint capturedSequence = sequence;
@@ -131,29 +121,22 @@ internal sealed class SelectionCapture
                 if (current != sequence)
                 {
                     capturedSequence = current;
-                    try
+                    // 读不到就等下一轮：剪贴板可能正被别人占着，重试比在这里死等安全
+                    if (ClipboardHop.ReadText() is string copied)
                     {
-                        if (Clipboard.ContainsText())
+                        capturedSequence = Native.ClipboardSequence();
+                        string? limited = Limit(copied);
+                        if (limited is null)
                         {
-                            string text = Clipboard.GetText();
-                            capturedSequence = Native.ClipboardSequence();
-                            string? limited = Limit(text);
-                            if (limited is null)
-                            {
-                                return null;
-                            }
-                            if (IsStaleEcho(limited, originalText, clipboardChangedAt))
-                            {
-                                // 与取词前的剪切板一致：旧选区被重新复制，剪切板内容没变，不需要还原
-                                capturedSequence = sequence;
-                                return null;
-                            }
-                            return limited;
+                            return null;
                         }
-                    }
-                    catch (Exception e) when (e is ExternalException or InvalidOperationException)
-                    {
-                        Debug.WriteLine($"[selection] Clipboard busy: {e.Message}");
+                        if (IsStaleEcho(limited, originalText, clipboardChangedAt))
+                        {
+                            // 与取词前的剪切板一致：旧选区被重新复制，剪切板内容没变，不需要还原
+                            capturedSequence = sequence;
+                            return null;
+                        }
+                        return limited;
                     }
                 }
                 if (!TargetStillForeground)
@@ -169,43 +152,18 @@ internal sealed class SelectionCapture
                 await Task.Delay(30, cancellationToken);
             }
             string? fallback = _uia.IsCompletedSuccessfully ? Limit(_uia.Result) : null;
-            return fallback is not null && !IsStaleEcho(fallback) ? fallback : null;
+            return fallback is not null && !await IsStaleEchoAsync(fallback, cancellationToken) ? fallback : null;
         }
         finally
         {
             // 不覆盖用户在取词结束后主动复制的新内容。
-            if (capturedSequence != sequence && Native.ClipboardSequence() == capturedSequence)
+            bool overwritten = capturedSequence != sequence && Native.ClipboardSequence() == capturedSequence;
+            bool restored = overwritten && ClipboardHop.Restore(original);
+            // 还原没在超时前写完时，被放弃的后台线程可能还在引用这张图，只能留着不释放
+            if (!overwritten || restored)
             {
-                try
-                {
-                    if (originalText is null && originalFiles is null && originalImage is null)
-                    {
-                        Clipboard.Clear();
-                    }
-                    else
-                    {
-                        DataObject data = new();
-                        if (originalText is not null)
-                        {
-                            data.SetData(DataFormats.UnicodeText, originalText);
-                        }
-                        if (originalFiles is not null)
-                        {
-                            data.SetData(DataFormats.FileDrop, originalFiles.Cast<string>().ToArray());
-                        }
-                        if (originalImage is not null)
-                        {
-                            data.SetData(DataFormats.Bitmap, originalImage);
-                        }
-                        Clipboard.SetDataObject(data, true);
-                    }
-                }
-                catch (Exception e) when (e is ExternalException or InvalidOperationException)
-                {
-                    Debug.WriteLine($"[selection] Clipboard restore failed: {e.Message}");
-                }
+                original.Image?.Dispose();
             }
-            originalImage?.Dispose();
         }
     }
 
@@ -213,19 +171,13 @@ internal sealed class SelectionCapture
     /// UIA 结果与当前剪切板比对：内容一致且那次复制早已过了新鲜窗口，说明是用户先前复制后
     /// 一直留着的选区，不是这次唤出时的划词，不能当成取词结果。
     /// </summary>
-    private static bool IsStaleEcho(string selection)
+    /// <param name="selection">UIA 读到的选区文本。</param>
+    /// <param name="token">取消等待的令牌。</param>
+    /// <returns>true 表示这是剪贴板里的旧内容。</returns>
+    private static async Task<bool> IsStaleEchoAsync(string selection, CancellationToken token)
     {
         long changedAt = LastClipboardChange;
-        string? text;
-        try
-        {
-            text = Clipboard.ContainsText() ? Clipboard.GetText() : null;
-        }
-        catch (Exception e) when (e is ExternalException or InvalidOperationException)
-        {
-            Debug.WriteLine($"[selection] Clipboard peek failed: {e.Message}");
-            return false;
-        }
+        string? text = await Task.Run(() => ClipboardHop.ReadText(), token);
         return IsStaleEcho(selection, text, changedAt);
     }
 

@@ -20,7 +20,7 @@ internal sealed class LauncherForm : Form
     private static readonly Color Accent = Color.FromArgb(0x4d, 0x8d, 0xff);
 
     private readonly AppSettings _settings;
-    private readonly AppIndex _index;
+    private AppIndex _index;
     private readonly string? _vsCode;
     private readonly EverythingSearch _everything = new();
     private readonly FileUsageStore _fileUsage;
@@ -43,6 +43,7 @@ internal sealed class LauncherForm : Form
     private int _dpi;
     private bool _awaitingFocus;
     private bool _hotkeyTaken;
+    private bool _rebuilding;
     private readonly bool _showOnStartup;
     private CancellationTokenSource? _summonCancellation;
     private CancellationTokenSource? _queryCancellation;
@@ -152,6 +153,7 @@ internal sealed class LauncherForm : Form
         Deactivate += (_, _) => Begin();
         Shown += async (_, _) =>
         {
+            Diag.WatchUiThread(this);
             Opacity = 0.995;
             if (_showOnStartup)
             {
@@ -353,6 +355,7 @@ internal sealed class LauncherForm : Form
         SelectionCapture capture = SelectionCapture.Start();
         PlaceAtPreferredPosition();
         _awaitingFocus = true;
+        Diag.Phase("取词+弹窗");
         Show();
         _ = SummonAsync(capture);
     }
@@ -384,6 +387,7 @@ internal sealed class LauncherForm : Form
             }
             token.ThrowIfCancellationRequested();
             // 取词结束后才抢焦点，否则用户窗口已经拿不到 Ctrl+C
+            Diag.Phase("抢焦点");
             Native.ForceForeground(Handle);
             _input.Focus();
             _input.SelectAll();
@@ -437,6 +441,7 @@ internal sealed class LauncherForm : Form
             return;
         }
         // 先显示原文与等待提示，翻译（尤其是首次加载本地模型）完成后原地替换。
+        Diag.Phase("翻译");
         _model.SetSelection(selection, null, pending: true);
         int id = _model.QueryId;
         if (selection.Length >= SelectionCapture.MaxChars)
@@ -755,6 +760,7 @@ internal sealed class LauncherForm : Form
             }
             results = [.. results.OrderByDescending(r => r.Score).Take(_settings.MaxResults)];
 
+            Diag.Phase("查询文件");
             List<Result> files = await Task.Run(() =>
             {
                 // 用户已经继续输入时不必再查再排；最终是否采用仍由 ApplyResults 的序号判断
@@ -808,14 +814,7 @@ internal sealed class LauncherForm : Form
         {
             return;
         }
-        try
-        {
-            Clipboard.SetText(text);
-        }
-        catch (Exception e) when (e is System.Runtime.InteropServices.ExternalException or InvalidOperationException)
-        {
-            Debug.WriteLine($"[copy] 写入剪贴板失败: {e.Message}");
-        }
+        ClipboardHop.WriteText(text);
     }
 
     /// <summary>在标准安装目录和 PATH 里的 code.cmd 旁查找 VS Code 主程序。</summary>
@@ -970,12 +969,43 @@ internal sealed class LauncherForm : Form
         _ = RunQueryAsync("", _model.QueryId);
     }
 
+    /// <summary>
+    /// 重建应用索引。重扫要等 PowerShell 枚举商店应用（最长 15 秒），必须在后台建好再整体替换：
+    /// 在 UI 线程上同步重扫这段时间窗口一帧都不画，会被系统判成挂起。
+    /// </summary>
+    /// <returns>无返回值。</returns>
     private void RebuildIndex()
     {
-        _index.Load(_settings.DataDir, true);
-        _model.Reset();
-        ShowState();
-        _ = RunQueryAsync("", _model.QueryId);
+        if (_rebuilding)
+        {
+            return;
+        }
+        _rebuilding = true;
+        _ = RebuildIndexAsync();
+    }
+
+    private async Task RebuildIndexAsync()
+    {
+        try
+        {
+            Diag.Phase("重建索引");
+            Flash("正在重建应用索引…");
+            AppIndex rebuilt = new();
+            await Task.Run(() => rebuilt.Load(_settings.DataDir, true));
+            _index = rebuilt;
+            _model.Reset();
+            ShowState();
+            Flash("索引已重建");
+            _ = RunQueryAsync("", _model.QueryId);
+        }
+        catch (Exception e)
+        {
+            Flash($"重建索引失败：{e.Message}");
+        }
+        finally
+        {
+            _rebuilding = false;
+        }
     }
 
     protected override void OnFormClosed(System.Windows.Forms.FormClosedEventArgs e)

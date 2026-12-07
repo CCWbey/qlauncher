@@ -11,9 +11,15 @@ internal static class Program
         using Mutex single = new(true, "QLaunch.SingleInstance", out bool owned);
         if (!owned)
         {
+            // 上一个实例如果是卡死而不是退出，双击图标只会静默无效，留一条痕迹便于判断
+            Diag.Note("已有实例持有单实例互斥量，本次启动直接退出");
             return;
         }
         ApplicationConfiguration.Initialize();
+        // 托盘程序崩了没有窗口可看：未处理异常先落盘，UI 线程上的异常记完继续跑
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, e) => Diag.Error("UI 线程", e.Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => Diag.Error("进程", e.ExceptionObject as Exception);
         Native.SetProcessDpiAwarenessContext((IntPtr)(-4));
 
         AppSettings settings = AppSettings.Load();
