@@ -27,7 +27,18 @@ internal static class Program
         index.Load(settings.DataDir, forceRebuild: args.Contains("--reindex"));
         Debug.WriteLine($"[qlaunch] 索引 {index.Entries.Count} 个应用，用时 {sw.ElapsedMilliseconds}ms");
 
-        Startup.Register(settings.LaunchAtStartup);
+        // 自启状态检查放到后台：任务计划服务在登录高峰期响应可能很慢，不能挡在窗口出现之前
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                Startup.Register(settings.LaunchAtStartup);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                Debug.WriteLine($"[qlaunch] 自启注册失败: {e.Message}");
+            }
+        });
         Application.Run(new LauncherForm(settings, index, args.Contains("--show")));
     }
 

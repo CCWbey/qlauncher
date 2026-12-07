@@ -9,7 +9,13 @@ internal sealed class SelectionCapture
     // 选整章、整页时文本会远超日常划词；上限只用来挡住整本文档级别的意外全选，
     // 正常长文本要截断后继续翻译，不能直接丢掉，否则看起来就是划词没反应。
     internal const int MaxChars = 20000;
+
+    // 取词前剪切板里已经躺着同一段文本时，Ctrl+C 往往只是把仍在高亮的旧选区又复制了一遍。
+    // 给刚复制完的文本留一个短窗口，"复制后立刻唤出翻译"仍然可用，之后再出现一律当旧内容忽略。
+    private const int FreshCopyWindowMs = 5000;
+
     private static Task<string?>? _uiaWorker;
+    private static long _lastClipboardChange = Environment.TickCount64;
 
     private readonly IntPtr _foreground;
     private readonly IntPtr _focus;
@@ -25,6 +31,14 @@ internal sealed class SelectionCapture
     }
 
     public bool TargetStillForeground => Native.GetForegroundWindow() == _foreground;
+
+    /// <summary>
+    /// 剪切板每次被写入都会收到 WM_CLIPBOARDUPDATE，用这个时间判断"当前剪切板内容有多新"。
+    /// </summary>
+    public static void NoteClipboardChange() =>
+        Interlocked.Exchange(ref _lastClipboardChange, Environment.TickCount64);
+
+    private static long LastClipboardChange => Interlocked.Read(ref _lastClipboardChange);
 
     public static SelectionCapture Start()
     {
@@ -57,7 +71,7 @@ internal sealed class SelectionCapture
         string? direct = completed == _uia && _uia.IsCompletedSuccessfully ? Limit(_uia.Result) : null;
         if (direct is not null)
         {
-            return direct;
+            return IsStaleEcho(direct) ? null : direct;
         }
 
         Stopwatch release = Stopwatch.StartNew();
@@ -76,7 +90,7 @@ internal sealed class SelectionCapture
         }
         if (_uia.IsCompletedSuccessfully && Limit(_uia.Result) is string selected)
         {
-            return selected;
+            return IsStaleEcho(selected) ? null : selected;
         }
 
         string? originalText;
@@ -96,6 +110,7 @@ internal sealed class SelectionCapture
 
         uint sequence = Native.ClipboardSequence();
         uint capturedSequence = sequence;
+        long clipboardChangedAt = LastClipboardChange;
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -122,7 +137,18 @@ internal sealed class SelectionCapture
                         {
                             string text = Clipboard.GetText();
                             capturedSequence = Native.ClipboardSequence();
-                            return Limit(text);
+                            string? limited = Limit(text);
+                            if (limited is null)
+                            {
+                                return null;
+                            }
+                            if (IsStaleEcho(limited, originalText, clipboardChangedAt))
+                            {
+                                // 与取词前的剪切板一致：旧选区被重新复制，剪切板内容没变，不需要还原
+                                capturedSequence = sequence;
+                                return null;
+                            }
+                            return limited;
                         }
                     }
                     catch (Exception e) when (e is ExternalException or InvalidOperationException)
@@ -142,7 +168,8 @@ internal sealed class SelectionCapture
                 }
                 await Task.Delay(30, cancellationToken);
             }
-            return _uia.IsCompletedSuccessfully ? Limit(_uia.Result) : null;
+            string? fallback = _uia.IsCompletedSuccessfully ? Limit(_uia.Result) : null;
+            return fallback is not null && !IsStaleEcho(fallback) ? fallback : null;
         }
         finally
         {
@@ -180,6 +207,34 @@ internal sealed class SelectionCapture
             }
             originalImage?.Dispose();
         }
+    }
+
+    /// <summary>
+    /// UIA 结果与当前剪切板比对：内容一致且那次复制早已过了新鲜窗口，说明是用户先前复制后
+    /// 一直留着的选区，不是这次唤出时的划词，不能当成取词结果。
+    /// </summary>
+    private static bool IsStaleEcho(string selection)
+    {
+        long changedAt = LastClipboardChange;
+        string? text;
+        try
+        {
+            text = Clipboard.ContainsText() ? Clipboard.GetText() : null;
+        }
+        catch (Exception e) when (e is ExternalException or InvalidOperationException)
+        {
+            Debug.WriteLine($"[selection] Clipboard peek failed: {e.Message}");
+            return false;
+        }
+        return IsStaleEcho(selection, text, changedAt);
+    }
+
+    private static bool IsStaleEcho(string selection, string? clipboardText, long changedAt)
+    {
+        string? previous = Limit(clipboardText);
+        return previous is not null
+            && string.Equals(selection, previous, StringComparison.Ordinal)
+            && Environment.TickCount64 - changedAt > FreshCopyWindowMs;
     }
 
     private static string? Limit(string? text)

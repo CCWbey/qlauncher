@@ -6,6 +6,7 @@ namespace QLaunch;
 internal static class Native
 {
     public const int WM_HOTKEY = 0x0312;
+    public const int WM_CLIPBOARDUPDATE = 0x031D;
     public const int WM_NCHITTEST = 0x0084;
     public const int WM_NCLBUTTONDOWN = 0x00A1;
     public const int HTCLIENT = 1;
@@ -200,6 +201,12 @@ internal static class Native
 
     [DllImport("user32.dll")]
     private static extern uint GetClipboardSequenceNumber();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool AddClipboardFormatListener(IntPtr hWnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool RemoveClipboardFormatListener(IntPtr hWnd);
 
     /// <summary>
     /// 剪贴板变更序号。任何程序写入剪贴板都会让它 +1，比比对文本内容可靠：

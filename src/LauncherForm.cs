@@ -141,6 +141,7 @@ internal sealed class LauncherForm : Form
         HandleCreated += (_, _) =>
         {
             Native.RoundCorners(Handle);
+            Native.AddClipboardFormatListener(Handle);
             if (!Native.RegisterHotKey(Handle, HotkeyId, Native.MOD_ALT | Native.MOD_NOREPEAT, Native.VK_SPACE))
             {
                 // 热键被别的启动器（如 ZTools）占用时，界面仍可用托盘图标唤出
@@ -164,6 +165,12 @@ internal sealed class LauncherForm : Form
     }
 
     protected override bool ShowWithoutActivation => true;
+
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        Native.RemoveClipboardFormatListener(Handle);
+        base.OnHandleDestroyed(e);
+    }
 
     private int S(float pixels) => (int)MathF.Round(pixels * Math.Max(96, DeviceDpi) / 96f);
 
@@ -227,7 +234,9 @@ internal sealed class LauncherForm : Form
                 startup.Checked = enabled;
                 _settings.Save();
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException
+                or System.Security.SecurityException or System.Runtime.InteropServices.COMException
+                or InvalidOperationException)
             {
                 MessageBox.Show($"无法更改开机自启：{e.Message}", "QLaunch", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
@@ -289,6 +298,11 @@ internal sealed class LauncherForm : Form
         if (m.Msg == Native.WM_HOTKEY && m.WParam.ToInt32() == HotkeyId)
         {
             Toggle();
+            return;
+        }
+        if (m.Msg == Native.WM_CLIPBOARDUPDATE)
+        {
+            SelectionCapture.NoteClipboardChange();
             return;
         }
         // 顶栏留白当作标题栏：按住即可拖动窗口。输入框和结果区仍保持各自的鼠标行为。
